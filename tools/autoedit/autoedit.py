@@ -170,6 +170,84 @@ def join_dashes(tokens):
     return out
 
 
+def _key(w):
+    return re.sub(r"[^a-zа-яёõäöüšž0-9]", "", w.lower().replace("ё", "е"))
+
+
+def align_script(text, segs, x16, lang, verbose=True):
+    """Assign the script to the speech segments in order (Whisper + dynamic programming).
+    Every script word ends up under the segment where it is spoken; a segment that gets no
+    words and repeats the next one (a flub/retake) is dropped from the audio.
+    Returns (kept_segments, words_on_original_time_axis)."""
+    import difflib, sherpa_onnx
+    d = os.path.join(MODELS, "sherpa-onnx-whisper-base")
+    rec = sherpa_onnx.OfflineRecognizer.from_whisper(
+        encoder=f"{d}/base-encoder.int8.onnx", decoder=f"{d}/base-decoder.int8.onnx",
+        tokens=f"{d}/base-tokens.txt", language=lang, task="transcribe")
+    toks = join_dashes(text.split())
+    keys = [_key(t) for t in toks]
+    hyps, hks = [], []
+    for a, b in segs:
+        st = rec.create_stream(); st.accept_waveform(16000, x16[int(a * 16000):int(b * 16000)])
+        rec.decode_stream(st)
+        h = st.result.text.strip()
+        hyps.append(h); hks.append(" ".join(k for k in (_key(w) for w in h.split()) if k))
+    n, L, CAP = len(segs), len(toks), 45
+    memo = {}
+    total_chars = sum(len(k) for k in keys)
+    total_time = sum(b - a for a, b in segs)
+    rate = total_chars / max(total_time, 1e-6)
+
+    def score(i, a, b):
+        if (i, a, b) in memo:
+            return memo[(i, a, b)]
+        hk = hks[i]
+        sk = " ".join(k for k in keys[a:b] if k)
+        if not sk:
+            v = -0.5 * len(hk) - (0.0 if a == b else 2.0 * (b - a) if not hk else 0.0)
+        else:
+            m = sum(bl.size for bl in difflib.SequenceMatcher(None, hk, sk, autojunk=False).get_matching_blocks())
+            v = m - 0.5 * (len(hk) - m) - 0.5 * (len(sk) - m)
+        expect = rate * (segs[i][1] - segs[i][0])
+        v -= 0.25 * abs(sum(len(k) for k in keys[a:b]) - expect)
+        memo[(i, a, b)] = v
+        return v
+    NEG = -1e18
+    dp = [[NEG] * (L + 1) for _ in range(n + 1)]
+    bk = [[0] * (L + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+    for i in range(n):
+        for a in range(L + 1):
+            if dp[i][a] == NEG:
+                continue
+            for b in range(a, min(L, a + CAP) + 1):
+                v = dp[i][a] + score(i, a, b)
+                if v > dp[i + 1][b]:
+                    dp[i + 1][b] = v; bk[i + 1][b] = a
+    spans, b = [None] * n, L
+    if dp[n][L] == NEG:
+        raise RuntimeError("script too long for the speech")
+    for i in range(n, 0, -1):
+        a = bk[i][b]; spans[i - 1] = (a, b); b = a
+    dropped = set()
+    for i, (a, b) in enumerate(spans):
+        if a == b and hks[i]:
+            nxt = next((j for j in range(i + 1, n) if spans[j][1] > spans[j][0]), None)
+            if nxt is not None:
+                r = difflib.SequenceMatcher(None, hks[i], hks[nxt][:len(hks[i]) + 6]).ratio()
+                if r >= 0.5:
+                    dropped.add(i)
+    kept = [segs[i] for i in range(n) if i not in dropped]
+    words = []
+    for i, (a, b) in enumerate(spans):
+        tag = "DROP retake" if i in dropped else ("no caption" if a == b else "")
+        if verbose:
+            print(f"    part {i}: '{hyps[i][:34]}' -> '{' '.join(toks[a:b])[:40]}' {tag}")
+        if i not in dropped and b > a:
+            words += spread(toks[a:b], *segs[i])
+    return kept, words
+
+
 def remap(words, tmap):
     out = []
     for w, t0, t1 in words:
@@ -444,6 +522,7 @@ def main():
     ap.add_argument("--lang", default="ru", help="speech language for auto captions (ru, en, et, ...)")
     ap.add_argument("--no-captions", action="store_true")
     ap.add_argument("--no-cut", action="store_true", help="keep pauses")
+    ap.add_argument("--no-align", action="store_true", help="spread script captions evenly instead of matching speech")
     ap.add_argument("--progress-bar", action="store_true")
     ap.add_argument("--plan", help='JSON: clip indexes per script sentence, e.g. [[0,1],[2],[3]] (b-roll mode)')
     ap.add_argument("--font")
@@ -461,6 +540,13 @@ def main():
         segs = [(0.0, len(x16) / 16000)] if a.no_cut else speech_segments(x16)
         if not segs:
             raise SystemExit("No speech found in " + voice_path)
+        aligned = None
+        if a.script and not a.no_captions and not a.no_align:
+            print("    aligning script to speech…")
+            try:
+                segs, aligned = align_script(open(a.script, encoding="utf-8").read(), segs, x16, a.lang)
+            except Exception as e:
+                print("    (alignment failed, using proportional captions:", e, ")")
         cut_audio, tmap = stitch(x48, segs)
         T = len(cut_audio) / SR
         removed = len(x16) / 16000 - T
@@ -469,7 +555,9 @@ def main():
         words = []
         if not a.no_captions:
             print("2/5 captions…")
-            if a.script:
+            if aligned is not None:
+                words = aligned
+            elif a.script:
                 words = script_words(open(a.script, encoding="utf-8").read(), segs)
             else:
                 words = transcribe(x16, segs, a.lang)
