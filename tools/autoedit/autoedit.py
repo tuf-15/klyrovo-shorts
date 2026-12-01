@@ -201,7 +201,7 @@ def load_font(path, size, weight="ExtraBold"):
     return f
 
 
-def chunk_words(words, max_words=3, max_chars=18, max_gap=0.35):
+def chunk_words(words, max_words=3, max_chars=16, max_gap=0.35):
     chunks, cur = [], []
     for w in words:
         if cur and (len(cur) >= max_words or sum(len(x[0]) + 1 for x in cur) + len(w[0]) > max_chars
@@ -218,6 +218,7 @@ class Captions:
 
     def __init__(self, words, font_path, y_frac=0.63, size=100, hi=(255, 214, 10), upper=True):
         self.chunks = chunk_words(words)
+        self.fontpath = font_path
         self.font = load_font(font_path, size)
         self.big = load_font(font_path, int(size * 1.08))
         self.y = int(H * y_frac)
@@ -252,7 +253,13 @@ class Captions:
         if total > W * 0.86 and len(toks) > 1:
             half = (len(toks) + 1) // 2
             lines = [list(range(half)), list(range(half, len(toks)))]
-        lh = int(self.font.size * 1.18)
+        maxw = max(sum(widths[i] for i in idx) + space * (len(idx) - 1) for idx in lines)
+        if maxw > W * 0.9:  # long words: shrink this caption to fit
+            k = W * 0.9 / maxw
+            fonts = [load_font(self.fontpath, int(f.size * k)) for f in fonts]
+            widths = [d.textlength(t, font=f) for t, f in zip(toks, fonts)]
+            space = int(space * k)
+        lh = int(fonts[0].size * 1.18)
         y0 = 200 - lh * len(lines) // 2
         for li, idx in enumerate(lines):
             lw = sum(widths[i] for i in idx) + space * (len(idx) - 1)
@@ -365,6 +372,40 @@ def plan_broll(T, sources, segs_new, rng):
     return shots
 
 
+def sentence_ranges(words, T):
+    """Start/end of each sentence on the stitched timeline, from caption words."""
+    starts, new = [], True
+    for w, t0, t1 in words:
+        if new:
+            starts.append(t0); new = False
+        if re.search(r"[.!?…]$", w):
+            new = True
+    starts[0] = 0.0
+    return [(st, starts[i + 1] if i + 1 < len(starts) else T) for i, st in enumerate(starts)]
+
+
+def plan_sentences(ranges, plan, sources, rng, shot=2.3):
+    """One clip list per sentence: shots follow what is being said."""
+    shots, k = [], 0
+    offsets = [0.0] * len(sources)
+    for (a, b), clips in zip(ranges, plan):
+        clips = clips if isinstance(clips, list) else [clips]
+        n = max(1, int(round((b - a) / shot)))
+        n = max(n, min(len(clips), int((b - a) // 1.2) or 1))
+        d = (b - a) / n
+        for j in range(n):
+            si = clips[j % len(clips)]
+            src = sources[si]
+            avail = max(0.0, src.info["dur"] - d - 0.1)
+            start = offsets[si] % (avail + 1e-6) if avail > 0 else 0.0
+            offsets[si] += d + rng.uniform(0.3, 1.2)
+            zin = k % 2 == 0
+            shots.append(dict(src=si, s=start, t=a + j * d, d=d,
+                              z0=1.0 if zin else 1.12, z1=1.12 if zin else 1.0))
+            k += 1
+    return shots
+
+
 def plan_talk(tmap, src_index=0):
     shots = []
     for i, (a, b, n) in enumerate(tmap):
@@ -404,6 +445,7 @@ def main():
     ap.add_argument("--no-captions", action="store_true")
     ap.add_argument("--no-cut", action="store_true", help="keep pauses")
     ap.add_argument("--progress-bar", action="store_true")
+    ap.add_argument("--plan", help='JSON: clip indexes per script sentence, e.g. [[0,1],[2],[3]] (b-roll mode)')
     ap.add_argument("--font")
     ap.add_argument("--seed", type=int, default=7)
     a = ap.parse_args()
@@ -433,7 +475,17 @@ def main():
                 words = transcribe(x16, segs, a.lang)
             words = remap(words, tmap)
         print("3/5 planning shots…")
-        shots = plan_talk(tmap) if not a.voice else plan_broll(T, sources, tmap, rng)
+        if not a.voice:
+            shots = plan_talk(tmap)
+        elif a.plan and words:
+            plan = json.load(open(a.plan)) if os.path.exists(a.plan) else json.loads(a.plan)
+            ranges = sentence_ranges(words, T)
+            if len(plan) != len(ranges):
+                print(f"    plan has {len(plan)} entries, script has {len(ranges)} sentences — extra/missing reuse the last")
+                plan = (plan + [plan[-1]] * len(ranges))[:len(ranges)]
+            shots = plan_sentences(ranges, plan, sources, rng)
+        else:
+            shots = plan_broll(T, sources, tmap, rng)
 
         print("4/5 rendering video…")
         font = find_font(a.font)

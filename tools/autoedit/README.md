@@ -22,6 +22,8 @@ python autoedit.py street.mp4 shop.mp4 bus.mp4 --voice voice.m4a --script text.t
   --hook "Сколько остаётся от зарплаты в Эстонии?" --music music.mp3 -o short.mp4
 ```
 
+Картинка под смысл фраз: `--plan plan.json` — номера клипов для каждого предложения сценария, напр. `[[0,1],[2],[4,5],[3]]`.
+
 Полезные флаги: `--lang ru|en|et` (язык для автосубтитров), `--no-captions`, `--no-cut`, `--fit blur`, `--font путь/к/шрифту.ttf`.
 
 ## Установка на свой комп (Windows / Mac / Linux)
