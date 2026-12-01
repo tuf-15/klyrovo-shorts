@@ -248,13 +248,159 @@ def align_script(text, segs, x16, lang, verbose=True):
     return kept, words
 
 
+PARAKEET = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+NUMWORDS = set("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen
+sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million
+and""".split())
+
+
+def asr_words(x16):
+    """Parakeet (25 languages incl. en/ru/et) -> [(word, start, end)] with real per-word timing."""
+    import sherpa_onnx
+    d = os.path.join(MODELS, PARAKEET)
+    rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=f"{d}/encoder.int8.onnx", decoder=f"{d}/decoder.int8.onnx", joiner=f"{d}/joiner.int8.onnx",
+        tokens=f"{d}/tokens.txt", model_type="nemo_transducer", num_threads=max(1, os.cpu_count() or 1))
+    st = rec.create_stream(); st.accept_waveform(16000, x16); rec.decode_stream(st)
+    r = st.result
+    words = []
+    for tok, t in zip(r.tokens, r.timestamps):
+        if tok.startswith(" ") or not words:
+            words.append([tok.strip(), t, t])
+        else:
+            words[-1][0] += tok
+        words[-1][2] = t
+    out = []
+    for i, (w, a, b) in enumerate(words):
+        nxt = words[i + 1][1] if i + 1 < len(words) else b + 0.4
+        out.append((w, a, min(max(b + 0.12, a + 0.12), nxt)))
+    return [(w, a, b) for w, a, b in out if _key(w)]
+
+
+def _merge_numbers(words):
+    """Collapse spoken number words ('two thousand two hundred forty three') into one NUM token."""
+    out = []
+    for w, a, b in words:
+        k = _key(w)
+        isnum = any(c.isdigit() for c in k) or k in NUMWORDS
+        if isnum and out and out[-1][3] and not (k == "and" and not out[-1][3]):
+            out[-1] = (out[-1][0] + " " + w, out[-1][1], b, True)
+        else:
+            out.append((w, a, b, isnum and k != "and"))
+    return out
+
+
+def word_align(text, x16, segs, verbose=True):
+    """Exact captions: match script words to recognised words (with real timings).
+    Recognised runs that aren't in the script and repeat what follows (flubs/retakes) are cut out.
+    Returns (kept_segments, words_on_original_time_axis)."""
+    import difflib
+    toks = join_dashes(text.split())
+    sk = [_key(t) for t in toks]
+    snum = [any(c.isdigit() for c in k) for k in sk]
+    aw = _merge_numbers(asr_words(x16))
+    ak = [_key(w) if not isn else "#" for w, _, _, isn in aw]
+    n, m = len(toks), len(aw)
+
+    def sim(i, j):
+        if snum[i] or ak[j] == "#":
+            return 1.0 if (snum[i] and ak[j] == "#") else 0.0
+        if not sk[i]:
+            return 0.0
+        return difflib.SequenceMatcher(None, sk[i], ak[j], autojunk=False).ratio()
+    GS, GA = -0.45, -0.35
+    D = np.zeros((n + 1, m + 1)); P = np.zeros((n + 1, m + 1), np.int8)
+    D[1:, 0] = GS * np.arange(1, n + 1); P[1:, 0] = 1
+    D[0, 1:] = GA * np.arange(1, m + 1); P[0, 1:] = 2
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            c = (D[i - 1, j - 1] + 2 * sim(i - 1, j - 1) - 0.8, D[i - 1, j] + GS, D[i, j - 1] + GA)
+            P[i, j] = int(np.argmax(c)); D[i, j] = c[P[i, j]]
+    match = {}
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and P[i, j] == 0:
+            if sim(i - 1, j - 1) >= 0.45:
+                match[i - 1] = j - 1
+            i, j = i - 1, j - 1
+        elif i > 0 and (j == 0 or P[i, j] == 1):
+            i -= 1
+        else:
+            j -= 1
+    used = set(match.values())
+    # flubs: unmatched recognised runs that repeat the words right after them
+    cuts, j = [], 0
+    while j < m:
+        if j in used:
+            j += 1; continue
+        k = j
+        while k < m and k not in used:
+            k += 1
+        run = " ".join(ak[j:k]); after = " ".join(ak[k:k + (k - j) + 1])
+        r = difflib.SequenceMatcher(None, run, after[:len(run) + 4]).ratio() if after else 0
+        if k < m and r >= 0.55:
+            cuts.append((aw[j][1] - 0.04, aw[k][1] - 0.06))
+            if verbose:
+                print(f"    cut retake: '{' '.join(w for w, *_ in aw[j:k])}'")
+        j = k
+    # times for every script word
+    times = [None] * n
+    for i_, j_ in match.items():
+        times[i_] = (aw[j_][1], aw[j_][2])
+    known = [i_ for i_ in range(n) if times[i_]]
+    if not known:
+        raise RuntimeError("could not match the script to the speech")
+    for i_ in range(n):
+        if times[i_]:
+            continue
+        prev = max((k for k in known if k < i_), default=None)
+        nxt = min((k for k in known if k > i_), default=None)
+        a = times[prev][1] if prev is not None else max(0.0, times[nxt][0] - 0.5)
+        b = times[nxt][0] if nxt is not None else times[prev][1] + 0.6
+        lo = prev if prev is not None else -1
+        hi = nxt if nxt is not None else n
+        span = hi - lo - 1
+        k_ = i_ - lo - 1
+        step = max(0.05, (b - a) / max(span, 1))
+        times[i_] = (a + k_ * step, a + (k_ + 1) * step)
+    words = [(toks[i_], times[i_][0], times[i_][1]) for i_ in range(n)]
+    if verbose:
+        print(f"    matched {len(match)}/{n} script words to speech")
+    # remove cut regions from the speech segments
+    kept = []
+    for a, b in segs:
+        parts = [(a, b)]
+        for ca, cb in cuts:
+            nxt_parts = []
+            for pa, pb in parts:
+                if cb <= pa or ca >= pb:
+                    nxt_parts.append((pa, pb))
+                else:
+                    if ca > pa + 0.05:
+                        nxt_parts.append((pa, ca))
+                    if cb < pb - 0.05:
+                        nxt_parts.append((cb, pb))
+            parts = nxt_parts
+        kept += parts
+    # keep caption words inside kept audio
+    words = [(w, max(t0, next((ka for ka, kb in kept if ka <= t0 + 1e-6 <= kb + 0.3), t0)), t1)
+             for w, t0, t1 in words]
+    return kept, words
+
+
 def remap(words, tmap):
     out = []
     for w, t0, t1 in words:
+        best = None
         for a, b, n in tmap:
             if a - 1e-6 <= t0 <= b + 1e-6:
-                out.append((w, n + (t0 - a), n + (min(t1, b) - a)))
-                break
+                best = (a, b, n); break
+            d = a - t0 if t0 < a else t0 - b
+            if best is None or d < best[3]:
+                best = (a, b, n, d)
+        a, b, n = best[:3]
+        t0c = min(max(t0, a), b)
+        out.append((w, n + (t0c - a), n + (min(max(t1, t0c + 0.05), b) - a)))
     return out
 
 
@@ -544,7 +690,11 @@ def main():
         if a.script and not a.no_captions and not a.no_align:
             print("    aligning script to speech…")
             try:
-                segs, aligned = align_script(open(a.script, encoding="utf-8").read(), segs, x16, a.lang)
+                txt = open(a.script, encoding="utf-8").read()
+                if os.path.exists(os.path.join(MODELS, PARAKEET, "tokens.txt")):
+                    segs, aligned = word_align(txt, x16, segs)
+                else:
+                    segs, aligned = align_script(txt, segs, x16, a.lang)
             except Exception as e:
                 print("    (alignment failed, using proportional captions:", e, ")")
         cut_audio, tmap = stitch(x48, segs)

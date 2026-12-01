@@ -1,4 +1,4 @@
-"""Download the speech models autoedit needs into ./models (about 160 MB, one time)."""
+"""Download the speech models autoedit needs into ./models (about 830 MB, one time)."""
 import os, tarfile, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,4 +23,12 @@ if not os.path.exists(os.path.join(wd, "base-encoder.int8.onnx")):
         p = os.path.join(wd, f)
         if os.path.exists(p):
             os.remove(p)
+pk = os.path.join(M, "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8")
+if not os.path.exists(os.path.join(pk, "tokens.txt")):
+    print("downloading Parakeet v3 (exact word timing, ~670 MB)…")
+    arc = os.path.join(M, "parakeet.tar.bz2")
+    urllib.request.urlretrieve(BASE + "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2", arc)
+    with tarfile.open(arc) as t:
+        t.extractall(M)
+    os.remove(arc)
 print("models ready in", M)
